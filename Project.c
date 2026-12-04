@@ -1,0 +1,745 @@
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define NAME_SIZE 80
+#define LINE_SIZE 188
+#define MAX_UNITS 1000000000
+#define MAX_PRICE INT64_C(1000000000)
+
+typedef struct {
+    int year, month, day;
+} Date;
+
+/* Each product owns a list of batches sorted by expiration date. */
+typedef struct Batch {
+    Date entry, expiration;
+    int quantity;
+    int64_t unit_cost;
+    struct Batch *next;
+} Batch;
+
+typedef struct Product {
+    int id;
+    char name[NAME_SIZE];
+    int64_t unit_price;
+    Batch *batches;
+    struct Product *next;
+} Product;
+
+typedef struct {
+    int quantity;
+    int64_t unit_cost;
+} SaleLine;
+
+typedef struct Sale {
+    struct Sale *next;
+    int product_id;
+    char name[NAME_SIZE];
+    int quantity;
+    int64_t unit_price, cost;
+    size_t line_count;
+    SaleLine lines[];
+} Sale;
+
+typedef struct {
+    Product *products;
+    Sale *sales, *last_sale;
+    int64_t revenue, cost;
+} Warehouse;
+
+/* Consume the entire line even when it exceeds the input buffer. */
+static bool read_line(const char *prompt, char out[LINE_SIZE])
+{
+    for (;;) {
+        size_t length = 0;
+        bool invalid = false;
+        int ch;
+
+        fputs(prompt, stdout);
+        fflush(stdout);
+        while ((ch = getchar()) != EOF && ch != '\n') {
+            if (ch == '\0' || length == LINE_SIZE - 1)
+                invalid = true;
+            else
+                out[length++] = (char)ch;
+        }
+        if (ch == EOF && (ferror(stdin) || (length == 0 && !invalid)))
+            return false;
+        if (!invalid) {
+            if (length > 0 && out[length - 1] == '\r')
+                --length;
+            out[length] = '\0';
+            return true;
+        }
+        puts("Input is too long or contains an invalid character.");
+        if (ch == EOF)
+            return false;
+    }
+}
+
+static char *trim(char *text)
+{
+    while (isspace((unsigned char)*text))
+        ++text;
+    size_t length = strlen(text);
+    while (length > 0 && isspace((unsigned char)text[length - 1]))
+        text[--length] = '\0';
+    return text;
+}
+
+static bool digit(char ch)
+{
+    return ch >= '0' && ch <= '9';
+}
+
+static bool read_int(const char *prompt, int minimum, int maximum, int *out)
+{
+    char line[LINE_SIZE];
+    while (read_line(prompt, line)) {
+        char *text = trim(line);
+        char *end;
+        errno = 0;
+        long value = strtol(text, &end, 10);
+        if (digit(*text) && *end == '\0' && errno == 0 &&
+            value >= minimum && value <= maximum) {
+            *out = (int)value;
+            return true;
+        }
+        printf("Enter a whole number from %d to %d.\n", minimum, maximum);
+    }
+    return false;
+}
+
+static bool read_name(char name[NAME_SIZE])
+{
+    char line[LINE_SIZE];
+    while (read_line("Product name: ", line)) {
+        char *text = trim(line);
+        size_t length = strlen(text);
+        if (length == 0 || length >= NAME_SIZE) {
+            printf("Enter a product name with 1 to %d characters.\n", NAME_SIZE - 1);
+            continue;
+        }
+        size_t i = 0;
+        while (i < length && text[i] >= ' ' && text[i] <= '~') {
+            name[i] = (char)tolower((unsigned char)text[i]);
+            ++i;
+        }
+        if (i == length) {
+            name[i] = '\0';
+            return true;
+        }
+        puts("Use printable ASCII characters in the product name.");
+    }
+    return false;
+}
+
+static bool read_price(const char *prompt, int64_t *out)
+{
+    char line[LINE_SIZE];
+    while (read_line(prompt, line)) {
+        const char *text = trim(line);
+        int64_t whole = 0, fraction = 0;
+        if (digit(*text)) {
+            while (digit(*text) && whole <= MAX_PRICE / 100)
+                whole = whole * 10 + (*text++ - '0');
+            if (*text == '.' && digit(text[1])) {
+                ++text;
+                fraction = (*text++ - '0') * 10;
+                if (digit(*text))
+                    fraction += *text++ - '0';
+            }
+            int64_t cents = whole * 100 + fraction;
+            if (*text == '\0' && cents <= MAX_PRICE) {
+                *out = cents;
+                return true;
+            }
+        }
+        puts("Enter a price from 0 to 10000000.00 BDT with up to two decimal places.");
+    }
+    return false;
+}
+
+static void print_money(int64_t cents)
+{
+    if (cents < 0) {
+        putchar('-');
+        cents = -cents;
+    }
+    printf("BDT %" PRId64 ".%02" PRId64, cents / 100, cents % 100);
+}
+
+static bool leap_year(int year)
+{
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+static int days_in_month(int year, int month)
+{
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return days[month - 1] + (month == 2 && leap_year(year));
+}
+
+/* Convert Gregorian dates to day numbers so comparisons ignore DST. */
+static long day_number(Date date)
+{
+    long year = date.year - 1;
+    long days = year * 365 + year / 4 - year / 100 + year / 400 + date.day;
+    for (int month = 1; month < date.month; ++month)
+        days += days_in_month(date.year, month);
+    return days;
+}
+
+static bool parse_date(const char *text, Date *out)
+{
+    if (strlen(text) != 10)
+        return false;
+    for (size_t i = 0; i < 10; ++i) {
+        if ((i == 4 || i == 7) ? text[i] != '-' : !digit(text[i]))
+            return false;
+    }
+    Date date = {0, 0, 0};
+    for (size_t i = 0; i < 4; ++i)
+        date.year = date.year * 10 + (text[i] - '0');
+    date.month = (text[5] - '0') * 10 + (text[6] - '0');
+    date.day = (text[8] - '0') * 10 + (text[9] - '0');
+    if (date.year == 0 || date.month < 1 || date.month > 12 ||
+        date.day < 1 || date.day > days_in_month(date.year, date.month))
+        return false;
+    *out = date;
+    return true;
+}
+
+static bool read_date(const char *prompt, const Date *after, Date *out)
+{
+    char line[LINE_SIZE];
+    while (read_line(prompt, line)) {
+        if (!parse_date(trim(line), out)) {
+            puts("Invalid Gregorian date. Use YYYY-MM-DD.");
+        } else if (after && day_number(*out) <= day_number(*after)) {
+            puts("Expiration date must be later than the entry date.");
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void print_date(Date date)
+{
+    printf("%04d-%02d-%02d", date.year, date.month, date.day);
+}
+
+static bool local_day(long *out)
+{
+    time_t now = time(NULL);
+    const struct tm *local = now == (time_t)-1 ? NULL : localtime(&now);
+    if (!local) {
+        puts("Unable to read the current local date.");
+        return false;
+    }
+    Date today = {local->tm_year + 1900, local->tm_mon + 1, local->tm_mday};
+    *out = day_number(today);
+    return true;
+}
+
+static bool confirm(const char *prompt)
+{
+    char line[LINE_SIZE];
+    while (read_line(prompt, line)) {
+        const char *text = trim(line);
+        if (strcmp(text, "y") == 0 || strcmp(text, "Y") == 0)
+            return true;
+        if (strcmp(text, "n") == 0 || strcmp(text, "N") == 0)
+            return false;
+        puts("Enter y or n.");
+    }
+    return false;
+}
+
+static Product *find_product(Product *head, const char *name)
+{
+    for (Product *item = head; item; item = item->next)
+        if (strcmp(item->name, name) == 0)
+            return item;
+    return NULL;
+}
+
+static Product *select_product(Product *head)
+{
+    char name[NAME_SIZE];
+    if (!read_name(name))
+        return NULL;
+    Product *item = find_product(head, name);
+    if (!item)
+        printf("Product '%s' was not found.\n", name);
+    return item;
+}
+
+static bool expired(const Batch *batch, long today)
+{
+    return day_number(batch->expiration) < today;
+}
+
+static int stock(const Product *item, long today, bool include_expired)
+{
+    int count = 0;
+    for (const Batch *batch = item->batches; batch; batch = batch->next)
+        if (include_expired || !expired(batch, today))
+            count += batch->quantity;
+    return count;
+}
+
+static void show_alerts(const Product *head, long today)
+{
+    bool found = false;
+    for (const Product *item = head; item; item = item->next) {
+        int available = stock(item, today, false);
+        if (available <= 2) {
+            printf("Warning! Low stock of '%s'. Available units: %d.\n",
+                   item->name, available);
+            found = true;
+        }
+        for (const Batch *batch = item->batches; batch; batch = batch->next) {
+            long remaining = day_number(batch->expiration) - today;
+            if (remaining <= 2) {
+                printf("Warning! '%s' (%d units) %s ", item->name, batch->quantity,
+                       remaining < 0 ? "expired on" : "expires on");
+                print_date(batch->expiration);
+                if (remaining == 0)
+                    fputs(" (today)", stdout);
+                else if (remaining > 0)
+                    printf(" (in %ld %s)", remaining, remaining == 1 ? "day" : "days");
+                puts(".");
+                found = true;
+            }
+        }
+    }
+    if (!found)
+        puts("No stock or expiration alerts.");
+}
+
+static void show_product(const Product *item, long today, bool admin)
+{
+    printf("%s | Available: %d | Selling price per unit: ",
+           item->name, stock(item, today, false));
+    print_money(item->unit_price);
+    const Batch *batch = item->batches;
+    while (batch && expired(batch, today))
+        batch = batch->next;
+    if (batch) {
+        fputs(" | Earliest available expiry: ", stdout);
+        print_date(batch->expiration);
+    }
+    if (admin)
+        printf(" | ID: %d | Total held: %d", item->id, stock(item, today, true));
+    putchar('\n');
+
+    if (admin) {
+        for (batch = item->batches; batch; batch = batch->next) {
+            printf("  %d %s | Entry: ", batch->quantity,
+                   batch->quantity == 1 ? "unit" : "units");
+            print_date(batch->entry);
+            fputs(" | Expiration: ", stdout);
+            print_date(batch->expiration);
+            fputs(" | Cost per unit: ", stdout);
+            print_money(batch->unit_cost);
+            puts(expired(batch, today) ? " | Expired" : "");
+        }
+    }
+}
+
+static void list_products(const Product *head, long today, bool admin)
+{
+    bool found = false;
+    for (const Product *item = head; item; item = item->next) {
+        if (admin || stock(item, today, false) > 0) {
+            show_product(item, today, admin);
+            found = true;
+        }
+    }
+    if (!found)
+        puts(admin ? "No products in inventory." : "No products are available.");
+}
+
+static bool add_stock(Warehouse *warehouse)
+{
+    char name[NAME_SIZE];
+    if (!read_name(name))
+        return false;
+    Product *item = find_product(warehouse->products, name);
+    int id = 0;
+    if (item) {
+        id = item->id;
+        printf("Restocking '%s' (ID %d). The selling price applies to all batches.\n",
+               item->name, id);
+    } else {
+        for (;;) {
+            if (!read_int("New product ID: ", 1, INT_MAX, &id))
+                return false;
+            Product *other = warehouse->products;
+            while (other && other->id != id)
+                other = other->next;
+            if (!other)
+                break;
+            puts("That product ID already exists.");
+        }
+    }
+
+    int space = MAX_UNITS - (item ? stock(item, 0, true) : 0);
+    if (space == 0) {
+        puts("This product is at its inventory limit.");
+        return false;
+    }
+
+    Batch details = {0};
+    int64_t unit_price;
+    if (!read_int("Quantity to add: ", 1, space, &details.quantity) ||
+        !read_date("Entry date (YYYY-MM-DD): ", NULL, &details.entry) ||
+        !read_date("Expiration date (YYYY-MM-DD): ", &details.entry, &details.expiration) ||
+        !read_price("Purchase price per unit (BDT): ", &details.unit_cost) ||
+        !read_price("Selling price per unit (BDT): ", &unit_price))
+        return false;
+
+    Batch *batch = malloc(sizeof *batch);
+    if (!batch) {
+        puts("Unable to allocate a stock batch.");
+        return false;
+    }
+    if (!item) {
+        item = malloc(sizeof *item);
+        if (!item) {
+            free(batch);
+            puts("Unable to allocate a product.");
+            return false;
+        }
+        item->id = id;
+        strcpy(item->name, name);
+        item->batches = NULL;
+        item->next = warehouse->products;
+        warehouse->products = item;
+    }
+
+    item->unit_price = unit_price;
+    *batch = details;
+    Batch **position = &item->batches;
+    long expiration = day_number(batch->expiration);
+    while (*position && day_number((*position)->expiration) <= expiration)
+        position = &(*position)->next;
+    batch->next = *position;
+    *position = batch;
+    printf("Added %d units of '%s'.\n", batch->quantity, item->name);
+    return true;
+}
+
+/* The caller checks that enough eligible stock exists before removing it. */
+static void remove_units(Product *item, int quantity, long today, bool include_expired)
+{
+    Batch **position = &item->batches;
+    while (quantity > 0) {
+        Batch *batch = *position;
+        if (!include_expired && expired(batch, today)) {
+            position = &batch->next;
+        } else if (batch->quantity > quantity) {
+            batch->quantity -= quantity;
+            return;
+        } else {
+            quantity -= batch->quantity;
+            *position = batch->next;
+            free(batch);
+        }
+    }
+}
+
+static bool admin_remove(Product *head)
+{
+    Product *item = select_product(head);
+    if (!item)
+        return false;
+    int held = stock(item, 0, true);
+    if (held == 0) {
+        puts("There are no units to remove.");
+        return false;
+    }
+    int quantity;
+    if (!read_int("Quantity to remove: ", 1, held, &quantity))
+        return false;
+    remove_units(item, quantity, 0, true);
+    printf("Removed %d units of '%s' from inventory.\n", quantity, item->name);
+    return true;
+}
+
+static void free_product(Product *item)
+{
+    Batch *batch = item->batches;
+    while (batch) {
+        Batch *next = batch->next;
+        free(batch);
+        batch = next;
+    }
+    free(item);
+}
+
+static void delete_product(Product **head)
+{
+    Product *item = select_product(*head);
+    if (!item || !confirm("Delete this product and any remaining batches? (y/n): "))
+        return;
+    while (*head != item)
+        head = &(*head)->next;
+    *head = item->next;
+    printf("Deleted '%s' from inventory.\n", item->name);
+    free_product(item);
+}
+
+static void update_price(Product *head)
+{
+    Product *item = select_product(head);
+    if (item && read_price("New selling price per unit (BDT): ", &item->unit_price))
+        printf("Updated the selling price of '%s'.\n", item->name);
+}
+
+static void purchase(Warehouse *warehouse, long today)
+{
+    Product *item = select_product(warehouse->products);
+    if (!item)
+        return;
+    int available = stock(item, today, false);
+    if (available == 0) {
+        printf("'%s' is out of stock.\n", item->name);
+        return;
+    }
+
+    int quantity;
+    if (!read_int("Quantity to purchase: ", 1, INT_MAX, &quantity))
+        return;
+    if (quantity > available) {
+        printf("Only %d units of '%s' are available.\n", available, item->name);
+        if (!confirm("Purchase the available quantity? (y/n): ")) {
+            puts("Order cancelled.");
+            return;
+        }
+        quantity = available;
+    }
+
+    /* Reserve the complete sales record before touching inventory. */
+    const Batch *first = item->batches;
+    while (expired(first, today))
+        first = first->next;
+    size_t lines = 0;
+    int remaining = quantity;
+    int64_t cost = 0;
+    for (const Batch *batch = first; remaining > 0; batch = batch->next) {
+        int taken = remaining < batch->quantity ? remaining : batch->quantity;
+        cost += taken * batch->unit_cost;
+        remaining -= taken;
+        ++lines;
+    }
+
+    int64_t revenue = quantity * item->unit_price;
+    if (warehouse->revenue > INT64_MAX - revenue || warehouse->cost > INT64_MAX - cost ||
+        lines > (SIZE_MAX - sizeof(Sale)) / sizeof(SaleLine)) {
+        puts("Order exceeds the sales record limit.");
+        return;
+    }
+    Sale *sale = malloc(sizeof *sale + lines * sizeof sale->lines[0]);
+    if (!sale) {
+        puts("Unable to allocate a sales record. Order cancelled.");
+        return;
+    }
+    sale->next = NULL;
+    sale->product_id = item->id;
+    strcpy(sale->name, item->name);
+    sale->quantity = quantity;
+    sale->unit_price = item->unit_price;
+    sale->cost = cost;
+    sale->line_count = lines;
+    remaining = quantity;
+    const Batch *batch = first;
+    for (size_t i = 0; i < lines; ++i, batch = batch->next) {
+        int taken = remaining < batch->quantity ? remaining : batch->quantity;
+        sale->lines[i] = (SaleLine){taken, batch->unit_cost};
+        remaining -= taken;
+    }
+
+    remove_units(item, quantity, today, false);
+    if (warehouse->last_sale)
+        warehouse->last_sale->next = sale;
+    else
+        warehouse->sales = sale;
+    warehouse->last_sale = sale;
+    warehouse->revenue += revenue;
+    warehouse->cost += cost;
+    printf("Purchased %d units of '%s'. Total: ", quantity, item->name);
+    print_money(revenue);
+    putchar('\n');
+}
+
+static void sales_report(const Warehouse *warehouse)
+{
+    if (!warehouse->sales)
+        puts("No sales recorded.");
+    for (const Sale *sale = warehouse->sales; sale; sale = sale->next) {
+        printf("%s (ID %d) | Sold: %d | Selling price per unit: ",
+               sale->name, sale->product_id, sale->quantity);
+        print_money(sale->unit_price);
+        fputs(" | Profit/loss: ", stdout);
+        print_money(sale->quantity * sale->unit_price - sale->cost);
+        putchar('\n');
+        for (size_t i = 0; i < sale->line_count; ++i) {
+            int quantity = sale->lines[i].quantity;
+            printf("  %d %s | Cost per unit: ", quantity, quantity == 1 ? "unit" : "units");
+            print_money(sale->lines[i].unit_cost);
+            putchar('\n');
+        }
+    }
+    fputs("Total revenue: ", stdout);
+    print_money(warehouse->revenue);
+    fputs("\nTotal cost of goods sold: ", stdout);
+    print_money(warehouse->cost);
+    fputs("\nTotal profit/loss: ", stdout);
+    print_money(warehouse->revenue - warehouse->cost);
+    putchar('\n');
+}
+
+static void customer_menu(Warehouse *warehouse)
+{
+    int choice;
+    for (;;) {
+        puts("\nCustomer menu\n1. View available products\n2. Search and count stock"
+             "\n3. Purchase products\n0. Back");
+        if (!read_int("Choice: ", 0, 3, &choice) || choice == 0)
+            return;
+
+        long today;
+        if (!local_day(&today))
+            return;
+        switch (choice) {
+        case 1: list_products(warehouse->products, today, false); break;
+        case 2: {
+            Product *item = select_product(warehouse->products);
+            if (item)
+                show_product(item, today, false);
+            break;
+        }
+        case 3: purchase(warehouse, today); break;
+        }
+    }
+}
+
+static void admin_menu(Warehouse *warehouse)
+{
+    long today;
+    if (local_day(&today))
+        show_alerts(warehouse->products, today);
+
+    for (;;) {
+        int choice;
+        puts("\nAdmin menu\n1. Add product or restock\n2. Remove stock"
+             "\n3. Search and count stock\n4. View inventory\n5. View alerts"
+             "\n6. View sales and total profit/loss\n7. Update selling price"
+             "\n8. Delete product\n0. Back");
+        if (!read_int("Choice: ", 0, 8, &choice) || choice == 0)
+            return;
+        if (!local_day(&today))
+            return;
+
+        switch (choice) {
+        case 1:
+            if (add_stock(warehouse))
+                show_alerts(warehouse->products, today);
+            break;
+        case 2:
+            if (admin_remove(warehouse->products))
+                show_alerts(warehouse->products, today);
+            break;
+        case 3: {
+            Product *item = select_product(warehouse->products);
+            if (item)
+                show_product(item, today, true);
+            break;
+        }
+        case 4: list_products(warehouse->products, today, true); break;
+        case 5: show_alerts(warehouse->products, today); break;
+        case 6: sales_report(warehouse); break;
+        case 7: update_price(warehouse->products); break;
+        case 8: delete_product(&warehouse->products); break;
+        }
+    }
+}
+
+static bool initialize_admin_password(char password[LINE_SIZE])
+{
+    const char *configured = getenv("WAREHOUSE_ADMIN_PASSWORD");
+    if (!configured || !*configured)
+        return read_line("Set this session's admin password (blank for customer-only mode): ",
+                         password);
+
+    size_t length = strlen(configured);
+    if (length >= LINE_SIZE || strchr(configured, '\n') ||
+        configured[length - 1] == '\r') {
+        puts("The configured admin password must fit on one input line.");
+        return read_line("Set this session's admin password (blank for customer-only mode): ",
+                         password);
+    }
+    strcpy(password, configured);
+    return true;
+}
+
+static bool admin_authenticated(const char *password)
+{
+    if (!*password) {
+        puts("Admin access is disabled for this session.");
+        return false;
+    }
+    char line[LINE_SIZE];
+    if (!read_line("Admin password: ", line))
+        return false;
+    if (strcmp(line, password) == 0)
+        return true;
+    puts("Incorrect admin password.");
+    return false;
+}
+
+int main(void)
+{
+    Warehouse warehouse = {0};
+    char password[LINE_SIZE];
+    bool ready = initialize_admin_password(password);
+    int choice;
+    while (ready) {
+        puts("\nWarehouse Management System\n1. Customer\n2. Admin\n0. Exit");
+        if (!read_int("Choice: ", 0, 2, &choice) || choice == 0)
+            break;
+        if (choice == 1)
+            customer_menu(&warehouse);
+        else if (admin_authenticated(password))
+            admin_menu(&warehouse);
+        ready = !feof(stdin) && !ferror(stdin);
+    }
+
+    while (warehouse.products) {
+        Product *next = warehouse.products->next;
+        free_product(warehouse.products);
+        warehouse.products = next;
+    }
+    while (warehouse.sales) {
+        Sale *next = warehouse.sales->next;
+        free(warehouse.sales);
+        warehouse.sales = next;
+    }
+    if (ferror(stdin)) {
+        fputs("Input read failed.\n", stderr);
+        return EXIT_FAILURE;
+    }
+    puts("Goodbye.");
+    return EXIT_SUCCESS;
+}
