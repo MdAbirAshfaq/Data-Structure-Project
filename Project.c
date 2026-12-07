@@ -54,7 +54,7 @@ typedef struct {
     Sale *sales, *last_sale;
     int64_t revenue, cost;
 } Warehouse;
-
+static bool local_day(long *out);
 /* Consume the entire line even when it exceeds the input buffer. */
 static bool read_line(const char *prompt, char out[LINE_SIZE])
 {
@@ -225,28 +225,6 @@ static bool parse_date(const char *text, Date *out)
     return true;
 }
 
-
-static bool read_date(const char *prompt, const Date *after, Date *out)
-{
-    char line[LINE_SIZE];
-    while (read_line(prompt, line)) {
-        if (!parse_date(trim(line), out)) {
-            puts("Invalid Gregorian date. Use DD-MM-YYYY.");
-        } else if (after && day_number(*out) <= day_number(*after)) {
-            puts("Expiration date must be later than the entry date.");
-        } else {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void print_date(Date date)
-{
-    printf("%02d-%02d-%04d", date.day, date.month, date.year);
-}
-
-
 static bool local_day(long *out)
 {
     time_t now = time(NULL);
@@ -259,6 +237,142 @@ static bool local_day(long *out)
     *out = day_number(today);
     return true;
 }
+
+
+static Date add_days(Date date, int days)
+{
+    while (days-- > 0) {
+        date.day++;
+
+        if (date.day > days_in_month(date.year, date.month)) {
+            date.day = 1;
+            date.month++;
+
+            if (date.month > 12) {
+                date.month = 1;
+                date.year++;
+            }
+        }
+    }
+
+    return date;
+}
+
+static bool add_demo_product(Warehouse *warehouse, int id,
+                             const char *name, int quantity,
+                             int64_t cost, int64_t price,
+                             Date today, Date expiration)
+{
+    Product *item = malloc(sizeof *item);
+    Batch *batch = malloc(sizeof *batch);
+
+    if (!item || !batch) {
+        free(item);
+        free(batch);
+        return false;
+    }
+
+    item->id = id;
+    strcpy(item->name, name);
+    item->unit_price = price;
+
+    batch->entry = today;
+    batch->expiration = expiration;
+    batch->quantity = quantity;
+    batch->unit_cost = cost;
+    batch->next = NULL;
+
+    item->batches = batch;
+    item->next = warehouse->products;
+    warehouse->products = item;
+
+    return true;
+}
+
+static bool seed_inventory(Warehouse *warehouse)
+{
+    long today_number;
+
+    if (!local_day(&today_number))
+        return false;
+
+    time_t now = time(NULL);
+    struct tm *local = localtime(&now);
+
+    if (!local)
+        return false;
+
+    Date today = {
+        local->tm_year + 1900,
+        local->tm_mon + 1,
+        local->tm_mday
+    };
+
+    if (today.year > 9969) {
+        puts("Unable to create sample expiration dates.");
+        return false;
+    }
+
+    Date expiration = add_days(today, 30);
+
+    bool success = true;
+
+    success &= add_demo_product(warehouse, 1, "rice",
+                                100, 5500, 6500, today, expiration);
+
+    success &= add_demo_product(warehouse, 2, "sugar",
+                                80, 9000, 10500, today, expiration);
+
+    success &= add_demo_product(warehouse, 3, "milk",
+                                50, 7000, 8500, today, expiration);
+
+    success &= add_demo_product(warehouse, 4, "oil",
+                                60, 15000, 17500, today, expiration);
+
+    if (!success) {
+        puts("Warning: Unable to add all sample products.");
+        return false;
+    }
+
+    puts("\nSample inventory added successfully!");
+    return true;
+}
+
+
+static bool read_date(const char *prompt, const Date *after, Date *out)
+{
+    char line[LINE_SIZE];
+    long today;
+
+    if (!local_day(&today))
+        return false;
+
+    while (read_line(prompt, line)) {
+        if (!parse_date(trim(line), out)) {
+            puts("Invalid date. Use DD-MM-YYYY.");
+        }
+        else if (!after && day_number(*out) != today) {
+            puts("Entry date must be today's date.");
+        }
+        else if (after && day_number(*out) <= day_number(*after)) {
+            puts("Expiration date must be later than the entry date.");
+        }
+        else {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+static void print_date(Date date)
+{
+    printf("%02d-%02d-%04d", date.day, date.month, date.year);
+}
+
+
+
 
 static bool confirm(const char *prompt)
 {
@@ -391,16 +505,26 @@ static bool add_stock(Warehouse *warehouse)
         printf("Restocking '%s' (ID %d). The selling price applies to all batches.\n",
                item->name, id);
     } else {
+        id = 1;
+
         for (;;) {
-            if (!read_int("New product ID: ", 1, INT_MAX, &id))
-                return false;
             Product *other = warehouse->products;
+
             while (other && other->id != id)
                 other = other->next;
+
             if (!other)
                 break;
-            puts("That product ID already exists.");
+
+            if (id == INT_MAX) {
+                puts("No more product IDs are available.");
+                return false;
+            }
+
+            id++;
         }
+
+        printf("Automatically assigned Product ID: %d\n", id);
     }
 
     int space = MAX_UNITS - (item ? stock(item, 0, true) : 0);
@@ -721,6 +845,10 @@ static bool admin_authenticated(const char *password)
 int main(void)
 {
     Warehouse warehouse = {0};
+    if (!seed_inventory(&warehouse)) {
+        puts("Unable to initialize sample inventory.");
+        return EXIT_FAILURE;
+    }
     char password[LINE_SIZE];
     bool ready = initialize_admin_password(password);
     int choice;
