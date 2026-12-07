@@ -198,32 +198,40 @@ static long day_number(Date date)
     return days;
 }
 
+
 static bool parse_date(const char *text, Date *out)
 {
     if (strlen(text) != 10)
         return false;
+
     for (size_t i = 0; i < 10; ++i) {
-        if ((i == 4 || i == 7) ? text[i] != '-' : !digit(text[i]))
+        if ((i == 2 || i == 5) ? text[i] != '-' : !digit(text[i]))
             return false;
     }
+
     Date date = {0, 0, 0};
-    for (size_t i = 0; i < 4; ++i)
+
+    date.day = (text[0] - '0') * 10 + (text[1] - '0');
+    date.month = (text[3] - '0') * 10 + (text[4] - '0');
+
+    for (size_t i = 6; i < 10; ++i)
         date.year = date.year * 10 + (text[i] - '0');
-    date.month = (text[5] - '0') * 10 + (text[6] - '0');
-    date.day = (text[8] - '0') * 10 + (text[9] - '0');
+
     if (date.year == 0 || date.month < 1 || date.month > 12 ||
         date.day < 1 || date.day > days_in_month(date.year, date.month))
         return false;
+
     *out = date;
     return true;
 }
+
 
 static bool read_date(const char *prompt, const Date *after, Date *out)
 {
     char line[LINE_SIZE];
     while (read_line(prompt, line)) {
         if (!parse_date(trim(line), out)) {
-            puts("Invalid Gregorian date. Use YYYY-MM-DD.");
+            puts("Invalid Gregorian date. Use DD-MM-YYYY.");
         } else if (after && day_number(*out) <= day_number(*after)) {
             puts("Expiration date must be later than the entry date.");
         } else {
@@ -235,8 +243,9 @@ static bool read_date(const char *prompt, const Date *after, Date *out)
 
 static void print_date(Date date)
 {
-    printf("%04d-%02d-%02d", date.year, date.month, date.day);
+    printf("%02d-%02d-%04d", date.day, date.month, date.year);
 }
+
 
 static bool local_day(long *out)
 {
@@ -403,8 +412,8 @@ static bool add_stock(Warehouse *warehouse)
     Batch details = {0};
     int64_t unit_price;
     if (!read_int("Quantity to add: ", 1, space, &details.quantity) ||
-        !read_date("Entry date (YYYY-MM-DD): ", NULL, &details.entry) ||
-        !read_date("Expiration date (YYYY-MM-DD): ", &details.entry, &details.expiration) ||
+        !read_date("Entry date (DD-MM-YYYY): ", NULL, &details.entry) ||
+        !read_date("Expiration date (DD-MM-YYYY): ", &details.entry, &details.expiration) ||
         !read_price("Purchase price per unit (BDT): ", &details.unit_cost) ||
         !read_price("Selling price per unit (BDT): ", &unit_price))
         return false;
