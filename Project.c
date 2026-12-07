@@ -199,31 +199,27 @@ static long day_number(Date date)
 }
 
 
+
 static bool parse_date(const char *text, Date *out)
 {
-    if (strlen(text) != 10)
+    int day, month, year;
+    char extra;
+
+    if (sscanf(text, "%d-%d-%d%c", &day, &month, &year, &extra) != 3)
         return false;
 
-    for (size_t i = 0; i < 10; ++i) {
-        if ((i == 2 || i == 5) ? text[i] != '-' : !digit(text[i]))
-            return false;
-    }
-
-    Date date = {0, 0, 0};
-
-    date.day = (text[0] - '0') * 10 + (text[1] - '0');
-    date.month = (text[3] - '0') * 10 + (text[4] - '0');
-
-    for (size_t i = 6; i < 10; ++i)
-        date.year = date.year * 10 + (text[i] - '0');
-
-    if (date.year == 0 || date.month < 1 || date.month > 12 ||
-        date.day < 1 || date.day > days_in_month(date.year, date.month))
+    if (year < 1 || year > 9999 ||
+        month < 1 || month > 12 ||
+        day < 1 || day > days_in_month(year, month))
         return false;
 
-    *out = date;
+    out->day = day;
+    out->month = month;
+    out->year = year;
+
     return true;
 }
+
 
 static bool local_day(long *out)
 {
@@ -334,7 +330,6 @@ static bool seed_inventory(Warehouse *warehouse)
         return false;
     }
 
-    puts("\nSample inventory added successfully!");
     return true;
 }
 
@@ -759,10 +754,18 @@ static void customer_menu(Warehouse *warehouse)
         case 1: list_products(warehouse->products, today, false); break;
         case 2: {
             Product *item = select_product(warehouse->products);
-            if (item)
+            
+            if (item) {
+            int available = stock(item, today, false);
+            
+            if (available == 0) {
+                printf("'%s' is stockout.\n", item->name);
+            } else {
                 show_product(item, today, false);
-            break;
+            }
         }
+    break;
+}
         case 3: purchase(warehouse, today); break;
         }
     }
