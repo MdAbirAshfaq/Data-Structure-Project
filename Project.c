@@ -583,11 +583,20 @@ static bool add_stock(Warehouse *warehouse)
     Batch details = {0};
     int64_t unit_price;
     if (!read_int("Quantity to add: ", 1, space, &details.quantity) ||
-        !read_date("Entry date (DD-MM-YYYY): ", NULL, &details.entry) ||
-        !read_date("Expiration date (DD-MM-YYYY): ", &details.entry, &details.expiration) ||
-        !read_price("Purchase price per unit (BDT): ", &details.unit_cost) ||
-        !read_price("Selling price per unit (BDT): ", &unit_price))
+    !read_date("Entry date (DD-MM-YYYY): ", NULL, &details.entry) ||
+    !read_date("Expiration date (DD-MM-YYYY): ", &details.entry, &details.expiration) ||
+    !read_price("Purchase price per unit (BDT): ", &details.unit_cost))
+    return false;
+
+do {
+    if (!read_price("Selling price per unit (BDT): ", &unit_price))
         return false;
+
+    if (unit_price < details.unit_cost) {
+        puts("Error! Selling price cannot be lower than purchase price.");
+    }
+
+} while (unit_price < details.unit_cost);
 
     Batch *batch = malloc(sizeof *batch);
     if (!batch) {
@@ -683,8 +692,35 @@ static void delete_product(Product **head)
 static void update_price(Product *head)
 {
     Product *item = select_product(head);
-    if (item && read_price("New selling price per unit (BDT): ", &item->unit_price))
-        printf("Updated the selling price of '%s'.\n", item->name);
+
+    if (!item)
+        return;
+
+    int64_t minimum_cost = 0;
+
+    for (Batch *batch = item->batches; batch; batch = batch->next) {
+        if (batch->quantity > 0 && batch->unit_cost > minimum_cost) {
+            minimum_cost = batch->unit_cost;
+        }
+    }
+
+    int64_t new_price;
+
+    do {
+        if (!read_price("New selling price per unit (BDT): ", &new_price))
+            return;
+
+        if (new_price < minimum_cost) {
+            printf("Error! Selling price cannot be lower than the highest purchase cost (");
+            print_money(minimum_cost);
+            puts(").");
+        }
+
+    } while (new_price < minimum_cost);
+
+    item->unit_price = new_price;
+
+    printf("Updated the selling price of '%s'.\n", item->name);
 }
 
 static void purchase(Warehouse *warehouse, long today)
