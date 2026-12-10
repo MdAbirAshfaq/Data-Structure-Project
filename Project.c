@@ -677,6 +677,35 @@ static void free_product(Product *item)
     free(item);
 }
 
+
+/* Free all sales records. */
+static void free_sales(Sale *sale)
+{
+    while (sale) {
+        Sale *next = sale->next;
+        free(sale);
+        sale = next;
+    }
+}
+
+/* Clear all allocated warehouse data. */
+static void clear_warehouse(Warehouse *warehouse)
+{
+    while (warehouse->products) {
+        Product *next = warehouse->products->next;
+        free_product(warehouse->products);
+        warehouse->products = next;
+    }
+
+    free_sales(warehouse->sales);
+
+    warehouse->sales = NULL;
+    warehouse->last_sale = NULL;
+    warehouse->revenue = 0;
+    warehouse->cost = 0;
+}
+
+
 static void delete_product(Product **head)
 {
     Product *item = select_product(*head);
@@ -857,8 +886,6 @@ static void customer_menu(Warehouse *warehouse)
 static void admin_menu(Warehouse *warehouse)
 {
     long today;
-    if (local_day(&today))
-        show_alerts(warehouse->products, today);
 
     for (;;) {
         int choice;
@@ -922,10 +949,16 @@ static bool admin_authenticated(const char *password)
 int main(void)
 {
     Warehouse warehouse = {0};
+
     if (!seed_inventory(&warehouse)) {
-        puts("Unable to initialize sample inventory.");
-        return EXIT_FAILURE;
+    puts("Unable to initialize sample inventory.");
+    clear_warehouse(&warehouse);
+    return EXIT_FAILURE;
     }
+
+    puts("Sample inventory initialized successfully.");
+
+
     char password[LINE_SIZE];
     bool ready = initialize_admin_password(password);
     int choice;
@@ -939,7 +972,6 @@ int main(void)
             admin_menu(&warehouse);
         ready = !feof(stdin) && !ferror(stdin);
     }
-
     while (warehouse.products) {
         Product *next = warehouse.products->next;
         free_product(warehouse.products);
