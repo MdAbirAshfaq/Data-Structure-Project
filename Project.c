@@ -9,6 +9,10 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #define NAME_SIZE 80
 #define LINE_SIZE 188
 #define MAX_UNITS 1000000000
@@ -129,7 +133,7 @@ static bool read_name(char name[NAME_SIZE])
             continue;
         }
         size_t i = 0;
-        while (i < length && text[i] >= ' ' && text[i] <= '~') {
+        while (i < length && text[i] >= ' ' && text[i] <= '~' && text[i] != '|') {
             name[i] = (char)tolower((unsigned char)text[i]);
             ++i;
         }
@@ -137,7 +141,7 @@ static bool read_name(char name[NAME_SIZE])
             name[i] = '\0';
             return true;
         }
-        puts("Use printable ASCII characters in the product name.");
+        puts("Use printable ASCII characters (except '|') in the product name.");
     }
     return false;
 }
@@ -158,7 +162,7 @@ static bool read_keyword(char keyword[NAME_SIZE])
 
         size_t i = 0;
 
-        while (i < length && text[i] >= ' ' && text[i] <= '~') {
+        while (i < length && text[i] >= ' ' && text[i] <= '~' && text[i] != '|') {
             keyword[i] = (char)tolower((unsigned char)text[i]);
             i++;
         }
@@ -168,7 +172,7 @@ static bool read_keyword(char keyword[NAME_SIZE])
             return true;
         }
 
-        puts("Use printable ASCII characters.");
+        puts("Use printable ASCII characters (except '|').");
     }
 
     return false;
@@ -855,6 +859,263 @@ static void sales_report(const Warehouse *warehouse)
     putchar('\n');
 }
 
+#define PRODUCTS_FILE "products.txt"
+#define SALES_FILE    "sales.txt"
+#define META_FILE     "meta.txt"
+
+static bool write_products(FILE *file, const void *data)
+{
+    const Warehouse *warehouse = data;
+    for (const Product *item = warehouse->products; item; item = item->next) {
+        fprintf(file, "PRODUCT %d|%s|%" PRId64 "\n",
+                item->id, item->name, item->unit_price);
+        for (const Batch *batch = item->batches; batch; batch = batch->next) {
+            fprintf(file, "BATCH %d|%" PRId64 "|%d-%d-%d|%d-%d-%d\n",
+                    batch->quantity, batch->unit_cost,
+                    batch->entry.day, batch->entry.month, batch->entry.year,
+                    batch->expiration.day, batch->expiration.month,
+                    batch->expiration.year);
+        }
+    }
+    return !ferror(file);
+}
+
+static bool write_sales(FILE *file, const void *data)
+{
+    const Warehouse *warehouse = data;
+    for (const Sale *sale = warehouse->sales; sale; sale = sale->next) {
+        fprintf(file, "SALE %d|%s|%d|%" PRId64 "|%" PRId64 "|%zu\n",
+                sale->product_id, sale->name, sale->quantity,
+                sale->unit_price, sale->cost, sale->line_count);
+        for (size_t i = 0; i < sale->line_count; ++i) {
+            fprintf(file, "LINE %d|%" PRId64 "\n",
+                    sale->lines[i].quantity, sale->lines[i].unit_cost);
+        }
+    }
+    return !ferror(file);
+}
+
+static bool write_meta(FILE *file, const void *data)
+{
+    const Warehouse *warehouse = data;
+    fprintf(file, "%" PRId64 "|%" PRId64 "\n",
+            warehouse->revenue, warehouse->cost);
+    return !ferror(file);
+}
+
+static bool atomic_write(const char *name,
+                         bool (*writer)(FILE *, const void *),
+                         const void *data)
+{
+    char tmp[LINE_SIZE];
+    snprintf(tmp, sizeof tmp, "%s.tmp", name);
+
+    FILE *file = fopen(tmp, "w");
+    if (!file) {
+        printf("Unable to open %s for writing.\n", tmp);
+        return false;
+    }
+
+    bool ok = writer(file, data);
+    if (fflush(file) != 0) ok = false;
+    if (fclose(file) != 0) ok = false;
+
+    if (!ok) {
+        remove(tmp);
+        return false;
+    }
+
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, name, MOVEFILE_REPLACE_EXISTING)) {
+        printf("Unable to replace %s (Windows error %lu).\n",
+               name, (unsigned long)GetLastError());
+        remove(tmp);
+        return false;
+    }
+#else
+    if (rename(tmp, name) != 0) {
+        perror("rename");
+        remove(tmp);
+        return false;
+    }
+#endif
+    return true;
+}
+
+static bool save_products(const Warehouse *warehouse)
+{
+    return atomic_write(PRODUCTS_FILE, write_products, warehouse);
+}
+
+static bool save_sales(const Warehouse *warehouse)
+{
+    return atomic_write(SALES_FILE, write_sales, warehouse);
+}
+
+static bool save_meta(const Warehouse *warehouse)
+{
+    return atomic_write(META_FILE, write_meta, warehouse);
+}
+
+
+static bool save_warehouse(const Warehouse *warehouse)
+{
+    bool ok = save_products(warehouse);
+    ok = save_sales(warehouse) && ok;
+    ok = save_meta(warehouse) && ok;
+    return ok;
+}
+
+static bool getline_raw(FILE *file, char *buf, size_t size)
+{
+    if (!fgets(buf, (int)size, file))
+        return false;
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+        buf[--len] = '\0';
+    return true;
+}
+
+static bool load_products(Warehouse *warehouse)
+{
+    FILE *file = fopen(PRODUCTS_FILE, "r");
+    if (!file)
+        return false; /* no file yet = fresh start, not an error */
+
+    char line[LINE_SIZE];
+    Product *current = NULL;
+
+    while (getline_raw(file, line, sizeof line)) {
+        if (strncmp(line, "PRODUCT ", 8) == 0) {
+            char *p = line + 8;
+            char *name = strchr(p, '|');
+            if (!name) continue;
+            *name++ = '\0';
+            char *price = strchr(name, '|');
+            if (!price) continue;
+            *price++ = '\0';
+
+            Product *item = malloc(sizeof *item);
+            if (!item) break;
+            item->id = atoi(p);
+            strncpy(item->name, name, NAME_SIZE - 1);
+            item->name[NAME_SIZE - 1] = '\0';
+            item->unit_price = strtoll(price, NULL, 10);
+            item->batches = NULL;
+            item->next = warehouse->products;
+            warehouse->products = item;
+            current = item;
+
+        } else if (strncmp(line, "BATCH ", 6) == 0 && current) {
+            char *p = line + 6;
+            char *qty  = p;
+            char *cost = strchr(qty, '|');  if (!cost) continue; *cost++ = '\0';
+            char *entry = strchr(cost, '|'); if (!entry) continue; *entry++ = '\0';
+            char *expir = strchr(entry, '|'); if (!expir) continue; *expir++ = '\0';
+
+            Batch *batch = malloc(sizeof *batch);
+            if (!batch) break;
+            batch->quantity  = atoi(qty);
+            batch->unit_cost = strtoll(cost, NULL, 10);
+            parse_date(entry, &batch->entry);
+            parse_date(expir, &batch->expiration);
+            batch->next = NULL;
+
+            /* append to keep expiration order */
+            Batch **pos = &current->batches;
+            while (*pos) pos = &(*pos)->next;
+            *pos = batch;
+        }
+    }
+
+    fclose(file);
+    return true;
+}
+
+static bool load_sales(Warehouse *warehouse)
+{
+    FILE *file = fopen(SALES_FILE, "r");
+    if (!file)
+        return false;
+
+    char line[LINE_SIZE];
+    Sale *current = NULL;
+    size_t line_index = 0;
+
+    while (getline_raw(file, line, sizeof line)) {
+        if (strncmp(line, "SALE ", 5) == 0) {
+            char *p = line + 5;
+            char *name = strchr(p, '|');  if (!name) continue; *name++ = '\0';
+            char *qty  = strchr(name, '|'); if (!qty) continue;  *qty++ = '\0';
+            char *up   = strchr(qty, '|');  if (!up) continue;   *up++ = '\0';
+            char *cost = strchr(up, '|');   if (!cost) continue; *cost++ = '\0';
+            char *cnt  = strchr(cost, '|'); if (!cnt) continue;  *cnt++ = '\0';
+
+            size_t line_count = strtoull(cnt, NULL, 10);
+            Sale *sale = malloc(sizeof *sale + line_count * sizeof(SaleLine));
+            if (!sale) break;
+            sale->next       = NULL;
+            sale->product_id = atoi(p);
+            strncpy(sale->name, name, NAME_SIZE - 1);
+            sale->name[NAME_SIZE - 1] = '\0';
+            sale->quantity   = atoi(qty);
+            sale->unit_price = strtoll(up, NULL, 10);
+            sale->cost       = strtoll(cost, NULL, 10);
+            sale->line_count = line_count;
+
+            if (warehouse->last_sale)
+                warehouse->last_sale->next = sale;
+            else
+                warehouse->sales = sale;
+            warehouse->last_sale = sale;
+
+            current = sale;
+            line_index = 0;
+
+        } else if (strncmp(line, "LINE ", 5) == 0 && current) {
+            if (line_index >= current->line_count) continue;
+            char *p = line + 5;
+            char *cost = strchr(p, '|'); if (!cost) continue; *cost++ = '\0';
+            current->lines[line_index].quantity  = atoi(p);
+            current->lines[line_index].unit_cost = strtoll(cost, NULL, 10);
+            ++line_index;
+        }
+    }
+
+    fclose(file);
+    return true;
+}
+
+static bool load_meta(Warehouse *warehouse)
+{
+    FILE *file = fopen(META_FILE, "r");
+    if (!file)
+        return false;
+
+    char line[LINE_SIZE];
+    if (getline_raw(file, line, sizeof line)) {
+        char *bar = strchr(line, '|');
+        if (bar) {
+            *bar++ = '\0';
+            warehouse->revenue = strtoll(line, NULL, 10);
+            warehouse->cost    = strtoll(bar,  NULL, 10);
+        }
+    }
+    fclose(file);
+    return true;
+}
+
+
+static bool load_warehouse(Warehouse *warehouse)
+{
+    bool had_products = load_products(warehouse);
+    load_sales(warehouse);
+    load_meta(warehouse);
+    return had_products;
+}
+
+
+
 static void customer_menu(Warehouse *warehouse)
 {
     int choice;
@@ -880,6 +1141,10 @@ static void customer_menu(Warehouse *warehouse)
 }
         case 3: purchase(warehouse, today); break;
         }
+
+        /* Persist after every action so a crash cannot lose it. */
+        if (!save_warehouse(warehouse))
+            puts("Warning: your last change could not be saved to disk.");
     }
 }
 
@@ -922,6 +1187,9 @@ static void admin_menu(Warehouse *warehouse)
         case 7: update_price(warehouse->products); break;
         case 8: delete_product(&warehouse->products); break;
         }
+
+        if (!save_warehouse(warehouse))
+            puts("Warning: your last change could not be saved to disk.");
     }
 }
 
@@ -950,14 +1218,17 @@ int main(void)
 {
     Warehouse warehouse = {0};
 
-    if (!seed_inventory(&warehouse)) {
-    puts("Unable to initialize sample inventory.");
-    clear_warehouse(&warehouse);
-    return EXIT_FAILURE;
+    if (!load_warehouse(&warehouse)) {
+        if (!seed_inventory(&warehouse)) {
+            puts("Unable to initialize sample inventory.");
+            clear_warehouse(&warehouse);
+            return EXIT_FAILURE;
+        }
+        puts("Sample inventory initialized successfully.");
+        save_warehouse(&warehouse);
+    } else {
+        puts("Saved warehouse data loaded successfully.");
     }
-
-    puts("Sample inventory initialized successfully.");
-
 
     char password[LINE_SIZE];
     bool ready = initialize_admin_password(password);
@@ -972,6 +1243,11 @@ int main(void)
             admin_menu(&warehouse);
         ready = !feof(stdin) && !ferror(stdin);
     }
+
+    /* Final save on graceful exit. */
+    if (!save_warehouse(&warehouse))
+        puts("Warning: some data could not be saved.");
+
     while (warehouse.products) {
         Product *next = warehouse.products->next;
         free_product(warehouse.products);
