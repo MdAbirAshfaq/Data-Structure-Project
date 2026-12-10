@@ -142,6 +142,38 @@ static bool read_name(char name[NAME_SIZE])
     return false;
 }
 
+static bool read_keyword(char keyword[NAME_SIZE])
+{
+    char line[LINE_SIZE];
+
+    while (read_line("Enter product name or keyword: ", line)) {
+
+        char *text = trim(line);
+        size_t length = strlen(text);
+
+        if (length == 0 || length >= NAME_SIZE) {
+            puts("Enter a keyword with 1 to 79 characters.");
+            continue;
+        }
+
+        size_t i = 0;
+
+        while (i < length && text[i] >= ' ' && text[i] <= '~') {
+            keyword[i] = (char)tolower((unsigned char)text[i]);
+            i++;
+        }
+
+        if (i == length) {
+            keyword[i] = '\0';
+            return true;
+        }
+
+        puts("Use printable ASCII characters.");
+    }
+
+    return false;
+}
+
 static bool read_price(const char *prompt, int64_t *out)
 {
     char line[LINE_SIZE];
@@ -454,7 +486,7 @@ static void show_product(const Product *item, long today, bool admin)
     while (batch && expired(batch, today))
         batch = batch->next;
     if (batch) {
-        fputs(" | Earliest available expiry: ", stdout);
+        fputs(" | Expired date: ", stdout);
         print_date(batch->expiration);
     }
     if (admin)
@@ -473,6 +505,26 @@ static void show_product(const Product *item, long today, bool admin)
             puts(expired(batch, today) ? " | Expired" : "");
         }
     }
+}
+
+static void search_products(Product *head, const char *keyword,
+                            long today, bool admin)
+{
+    bool found = false;
+
+    for (Product *item = head; item; item = item->next) {
+
+        if (strstr(item->name, keyword) != NULL) {
+
+            if (admin || stock(item, today, false) > 0) {
+                show_product(item, today, admin);
+                found = true;
+            }
+        }
+    }
+
+    if (!found)
+        printf("No products found matching '%s'.\n", keyword);
 }
 
 static void list_products(const Product *head, long today, bool admin)
@@ -753,17 +805,12 @@ static void customer_menu(Warehouse *warehouse)
         switch (choice) {
         case 1: list_products(warehouse->products, today, false); break;
         case 2: {
-            Product *item = select_product(warehouse->products);
-            
-            if (item) {
-            int available = stock(item, today, false);
-            
-            if (available == 0) {
-                printf("'%s' is stockout.\n", item->name);
-            } else {
-                show_product(item, today, false);
-            }
-        }
+    char keyword[NAME_SIZE];
+
+    if (read_keyword(keyword)) {
+        search_products(warehouse->products,
+                        keyword, today, false);
+    }
     break;
 }
         case 3: purchase(warehouse, today); break;
@@ -798,11 +845,14 @@ static void admin_menu(Warehouse *warehouse)
                 show_alerts(warehouse->products, today);
             break;
         case 3: {
-            Product *item = select_product(warehouse->products);
-            if (item)
-                show_product(item, today, true);
-            break;
-        }
+    char keyword[NAME_SIZE];
+
+    if (read_keyword(keyword)) {
+        search_products(warehouse->products,
+                        keyword, today, true);
+    }
+    break;
+}
         case 4: list_products(warehouse->products, today, true); break;
         case 5: show_alerts(warehouse->products, today); break;
         case 6: sales_report(warehouse); break;
